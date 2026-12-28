@@ -1,21 +1,31 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 """
-ALPHA B3 - Painel de Contexto (versao 3)
-Dados coletados pelo Python e gravados DENTRO do HTML.
-BCB: coleta por intervalo de datas (evita erro 400 do endpoint /ultimos).
-Graficos em SVG, sem dependencia externa.
+ALPHA B3 - Painel de Contexto (versao 4)
+- Horario sempre em Brasilia (America/Sao_Paulo), mesmo rodando em servidor UTC.
+- Graficos SVG com eixos: escala Y com grade e valores, eixo X com datas.
+- BCB: coleta por intervalo de datas.
 """
 
 import csv
 import io
 import json
-import urllib.parse
 import urllib.request
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
+try:
+    from zoneinfo import ZoneInfo
+    TZ = ZoneInfo("America/Sao_Paulo")
+except Exception:
+    TZ = timezone(timedelta(hours=-3))
+
+
+def agora():
+    return datetime.now(TZ)
+
+
+AGORA = agora().strftime("%d/%m/%Y %H:%M")
 ARQ = "dashboard.html"
-AGORA = datetime.now().strftime("%d/%m/%Y %H:%M")
 ERROS = []
 
 
@@ -24,7 +34,7 @@ ERROS = []
 # ----------------------------------------------------------------------
 def baixar(url, timeout=45):
     req = urllib.request.Request(url, headers={
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AlphaB3/3.0",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AlphaB3/4.0",
         "Accept": "*/*",
     })
     with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -39,8 +49,7 @@ def iso_para_br(d):
 
 
 def bcb(codigo, dias, ultimos):
-    """Busca serie do BCB por intervalo de datas e devolve as N ultimas observacoes."""
-    fim = datetime.now()
+    fim = agora()
     ini = fim - timedelta(days=dias)
     url = ("https://api.bcb.gov.br/dados/serie/bcdata.sgs.%s/dados"
            "?formato=json&dataInicial=%s&dataFinal=%s"
@@ -110,6 +119,18 @@ def fmt(v, casas=2):
     return padrao.format(v).replace(",", "X").replace(".", ",").replace("X", ".")
 
 
+def casas_eixo(amplitude):
+    if amplitude >= 1000:
+        return 0
+    if amplitude >= 100:
+        return 1
+    if amplitude >= 10:
+        return 1
+    if amplitude >= 1:
+        return 2
+    return 3
+
+
 def media(serie, n):
     if len(serie) < n:
         return None
@@ -148,44 +169,71 @@ def var_html(v):
 # ----------------------------------------------------------------------
 # GRAFICOS EM SVG
 # ----------------------------------------------------------------------
-def svg(serie, w=560, h=180, cor="#35d07f", barras=False):
+def svg(serie, w=560, h=210, cor="#35d07f", barras=False, eixos=True):
     if len(serie) < 2:
         return '<div class="vazio">sem dados</div>'
     vals = [x[1] for x in serie]
+    n = len(vals)
     vmin, vmax = min(vals), max(vals)
     if vmax == vmin:
         vmax = vmin + 1.0
-    n = len(vals)
-    m = 10.0
-    base = h - m
+
+    if eixos:
+        ml, mr, mt, mb = 58.0, 14.0, 12.0, 26.0
+        folga = (vmax - vmin) * 0.08
+    else:
+        ml = mr = 2.0
+        mt = mb = 4.0
+        folga = (vmax - vmin) * 0.14
+
+    vmin -= folga
+    vmax += folga
+    pw = w - ml - mr
+    ph = h - mt - mb
+    base = mt + ph
 
     def px(i):
-        return m + (w - 2 * m) * (i / float(n - 1))
+        return ml + pw * (i / float(n - 1))
 
     def py(v):
-        return base - (h - 2 * m) * ((v - vmin) / float(vmax - vmin))
+        return mt + ph - ph * ((v - vmin) / (vmax - vmin))
+
+    partes = []
+
+    if eixos:
+        casas = casas_eixo(vmax - vmin)
+        for k in range(4):
+            v = vmin + (vmax - vmin) * k / 3.0
+            y = py(v)
+            partes.append('<line x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f" '
+                          'stroke="#232b36" stroke-width="1"/>' % (ml, y, w - mr, y))
+            partes.append('<text x="%.1f" y="%.1f" text-anchor="end" font-size="9" '
+                          'fill="#8b97a8">%s</text>' % (ml - 7, y + 3, fmt(v, casas)))
+        for j, i in enumerate([0, n // 2, n - 1]):
+            ancora = "start" if j == 0 else ("end" if j == 2 else "middle")
+            partes.append('<text x="%.1f" y="%.1f" text-anchor="%s" font-size="9" '
+                          'fill="#8b97a8">%s</text>'
+                          % (px(i), h - 8, ancora, serie[i][0][:5]))
 
     if barras:
-        bw = (w - 2 * m) / float(n) * 0.70
-        partes = []
+        bw = pw / float(n) * 0.66
         for i, v in enumerate(vals):
             yv = py(v)
-            partes.append(
-                '<rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" '
-                'fill="%s" opacity="0.6"/>'
-                % (px(i) - bw / 2, min(yv, base), bw, abs(base - yv), cor))
-        corpo = "".join(partes)
+            x = max(ml, px(i) - bw / 2.0)
+            partes.append('<rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" '
+                          'fill="%s" opacity="0.65"/>'
+                          % (x, min(yv, base), bw, abs(base - yv), cor))
     else:
         pts = " ".join("%.1f,%.1f" % (px(i), py(v)) for i, v in enumerate(vals))
-        area = "%.1f,%.1f %s %.1f,%.1f" % (px(0), base, pts, px(n - 1), base)
-        corpo = ('<polygon points="%s" fill="%s" opacity="0.10"/>'
-                 '<polyline points="%s" fill="none" stroke="%s" '
-                 'stroke-width="2" stroke-linejoin="round"/>') % (area, cor, pts, cor)
+        if eixos:
+            area = "%.1f,%.1f %s %.1f,%.1f" % (px(0), base, pts, px(n - 1), base)
+            partes.append('<polygon points="%s" fill="%s" opacity="0.10"/>'
+                          % (area, cor))
+        partes.append('<polyline points="%s" fill="none" stroke="%s" '
+                      'stroke-width="2" stroke-linejoin="round"/>' % (pts, cor))
 
-    return ('<svg viewBox="0 0 %d %d" style="width:100%%;height:auto">'
-            '<line x1="%.0f" y1="%.0f" x2="%.0f" y2="%.0f" '
-            'stroke="#232b36" stroke-width="1"/>%s</svg>'
-            ) % (w, h, m, base, w - m, base, corpo)
+    return ('<svg viewBox="0 0 %d %d" style="width:100%%;height:auto">%s</svg>'
+            % (w, h, "".join(partes)))
 
 
 def legenda_serie(serie):
@@ -201,7 +249,7 @@ def card_grafico(titulo, serie, barras=False, cor="#35d07f", n=None):
         return ('<div class="card"><h3>%s</h3>'
                 '<div class="vazio">sem dados - ver rodape</div></div>') % titulo
     return ('<div class="card"><h3>%s</h3>%s%s</div>'
-            % (titulo, svg(s, 560, 180, cor, barras), legenda_serie(s)))
+            % (titulo, svg(s, 560, 210, cor, barras, True), legenda_serie(s)))
 
 
 # ----------------------------------------------------------------------
@@ -210,7 +258,7 @@ def card_grafico(titulo, serie, barras=False, cor="#35d07f", n=None):
 def kpi(titulo, valor, detalhe, serie=None, cor="#35d07f", barras=False):
     spark = ""
     if serie and len(serie) > 1:
-        spark = '<div class="spark">%s</div>' % svg(serie[-30:], 240, 42, cor, barras)
+        spark = '<div class="spark">%s</div>' % svg(serie[-30:], 240, 42, cor, barras, False)
     return ('<div class="kpi"><div class="kpi-t">%s</div>'
             '<div class="kpi-v">%s</div><div class="kpi-d">%s</div>%s</div>'
             ) % (titulo, valor, detalhe, spark)
@@ -422,7 +470,7 @@ font-size:11px;font-weight:600}
 .up{color:#35d07f}
 .dn{color:#f85149}
 .n{color:#8b97a8}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(400px,1fr));gap:12px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(420px,1fr));gap:12px}
 .card{background:#161b22;border:1px solid #232b36;border-radius:10px;padding:14px}
 .card h3{margin:0 0 8px;font-size:12.5px;font-weight:600}
 .cap{display:flex;justify-content:space-between;color:#8b97a8;
@@ -441,7 +489,7 @@ color:#5c6773;font-size:11px;line-height:1.7}
 <div class="wrap">
   <header>
     <h1>ALPHA <b>B3</b> - Painel de Contexto de Mercado</h1>
-    <div class="sub">Prototipo Fase 1 &middot; dados publicos BCB e FRED &middot; carga gravada em __AGORA__</div>
+    <div class="sub">Prototipo Fase 1 &middot; dados publicos BCB e FRED &middot; carga gravada em __AGORA__ (horario de Brasilia)</div>
   </header>
 
   <h2>Indicadores de contexto</h2>
@@ -513,7 +561,7 @@ def main():
     html = html.replace("__FONTES__", montar_fontes(d))
 
     total = sum(len(v) for v in d.values())
-    rodape = ("Carga em %s &middot; %d registros coletados. "
+    rodape = ("Carga em %s (horario de Brasilia) &middot; %d registros coletados. "
               "Fontes: Banco Central do Brasil (SGS) e Federal Reserve Economic Data (FRED)."
               % (AGORA, total))
     if ERROS:
