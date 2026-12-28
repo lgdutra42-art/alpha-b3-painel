@@ -1,22 +1,18 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 """
-ALPHA B3 - Painel de Contexto (versao 2)
-Os dados sao coletados pelo Python e gravados DENTRO do HTML.
-Nao depende do navegador para buscar nada. Graficos em SVG.
-
-COMO USAR
-1) Salve este arquivo como alpha_b3_dashboard.py
-2) Abra o cmd na pasta do arquivo e digite:  python alpha_b3_dashboard.py
-3) Abra o dashboard.html gerado (dois cliques)
-4) Para compartilhar: arraste o dashboard.html para app.netlify.com/drop
+ALPHA B3 - Painel de Contexto (versao 3)
+Dados coletados pelo Python e gravados DENTRO do HTML.
+BCB: coleta por intervalo de datas (evita erro 400 do endpoint /ultimos).
+Graficos em SVG, sem dependencia externa.
 """
 
 import csv
 import io
 import json
+import urllib.parse
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta
 
 ARQ = "dashboard.html"
 AGORA = datetime.now().strftime("%d/%m/%Y %H:%M")
@@ -24,11 +20,11 @@ ERROS = []
 
 
 # ----------------------------------------------------------------------
-# COLETA (feita no Python, sem CORS)
+# COLETA
 # ----------------------------------------------------------------------
 def baixar(url, timeout=45):
     req = urllib.request.Request(url, headers={
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AlphaB3/2.0",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AlphaB3/3.0",
         "Accept": "*/*",
     })
     with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -42,9 +38,13 @@ def iso_para_br(d):
     return d
 
 
-def bcb(codigo, n):
-    url = ("https://api.bcb.gov.br/dados/serie/bcdata.sgs.%s"
-           "/dados/ultimos/%s?formato=json") % (codigo, n)
+def bcb(codigo, dias, ultimos):
+    """Busca serie do BCB por intervalo de datas e devolve as N ultimas observacoes."""
+    fim = datetime.now()
+    ini = fim - timedelta(days=dias)
+    url = ("https://api.bcb.gov.br/dados/serie/bcdata.sgs.%s/dados"
+           "?formato=json&dataInicial=%s&dataFinal=%s"
+           ) % (codigo, ini.strftime("%d/%m/%Y"), fim.strftime("%d/%m/%Y"))
     arr = json.loads(baixar(url))
     out = []
     for it in arr:
@@ -52,7 +52,9 @@ def bcb(codigo, n):
             out.append((it["data"], float(str(it["valor"]).replace(",", "."))))
         except (KeyError, ValueError, TypeError):
             continue
-    return out
+    if not out:
+        raise Exception("resposta sem registros")
+    return out[-ultimos:] if ultimos else out
 
 
 def fred(serie, cosd="2024-01-01"):
@@ -76,15 +78,18 @@ def fred(serie, cosd="2024-01-01"):
 
 def coletar():
     d = {}
-    for nome, cod, n in [("ptax", 10813, 130), ("cdi", 12, 260),
-                         ("selic", 432, 30), ("ipca", 433, 36)]:
+    for nome, cod, dias, ult in [("ptax", 10813, 260, 130),
+                                 ("cdi", 12, 480, 260),
+                                 ("selic", 432, 150, 30),
+                                 ("ipca", 433, 1300, 36)]:
         try:
-            d[nome] = bcb(cod, n)
+            d[nome] = bcb(cod, dias, ult)
         except Exception as e:
             d[nome] = []
             ERROS.append("BCB %s (%s): %s" % (cod, nome, e))
         if not d[nome]:
             ERROS.append("BCB %s (%s): sem registros" % (cod, nome))
+
     for nome, cod in [("sp500", "SP500"), ("vix", "VIXCLS"),
                       ("ust10", "DGS10"), ("dxy", "DTWEXBGS")]:
         try:
@@ -98,7 +103,7 @@ def coletar():
 
 
 # ----------------------------------------------------------------------
-# AUXILIARES DE CALCULO E FORMATO
+# FORMATO E CALCULO
 # ----------------------------------------------------------------------
 def fmt(v, casas=2):
     padrao = "{:,.%df}" % casas
@@ -132,16 +137,16 @@ def variacao(serie):
 
 def var_html(v):
     if v is None:
-        return '<span class="n">—</span>'
+        return '<span class="n">&#8212;</span>'
     if v > 0.05:
-        return '<span class="up">▲ +%s%%</span>' % fmt(abs(v), 2)
+        return '<span class="up">&#9650; +%s%%</span>' % fmt(abs(v), 2)
     if v < -0.05:
-        return '<span class="dn">▼ -%s%%</span>' % fmt(abs(v), 2)
-    return '<span class="n">▬ %s%%</span>' % fmt(abs(v), 2)
+        return '<span class="dn">&#9660; -%s%%</span>' % fmt(abs(v), 2)
+    return '<span class="n">&#9648; %s%%</span>' % fmt(abs(v), 2)
 
 
 # ----------------------------------------------------------------------
-# GRAFICOS EM SVG (sem biblioteca externa)
+# GRAFICOS EM SVG
 # ----------------------------------------------------------------------
 def svg(serie, w=560, h=180, cor="#35d07f", barras=False):
     if len(serie) < 2:
@@ -175,8 +180,7 @@ def svg(serie, w=560, h=180, cor="#35d07f", barras=False):
         area = "%.1f,%.1f %s %.1f,%.1f" % (px(0), base, pts, px(n - 1), base)
         corpo = ('<polygon points="%s" fill="%s" opacity="0.10"/>'
                  '<polyline points="%s" fill="none" stroke="%s" '
-                 'stroke-width="2" stroke-linejoin="round"/>')
-        corpo = corpo % (area, cor, pts, cor)
+                 'stroke-width="2" stroke-linejoin="round"/>') % (area, cor, pts, cor)
 
     return ('<svg viewBox="0 0 %d %d" style="width:100%%;height:auto">'
             '<line x1="%.0f" y1="%.0f" x2="%.0f" y2="%.0f" '
@@ -219,22 +223,22 @@ def montar_kpis(d):
     if s:
         dt, v = s[-1]
         k.append(kpi("PTAX venda", "R$ " + fmt(v, 4),
-                     "Última: %s · %s" % (dt, var_html(variacao(s))), s))
+                     "Ultima: %s &middot; %s" % (dt, var_html(variacao(s))), s))
 
     s = d.get("cdi", [])
     if s:
         dt, v = s[-1]
         c12 = composto(s, 252)
-        det = "Última: %s" % dt
+        det = "Ultima: %s" % dt
         if c12 is not None:
-            det += " · 12m: " + fmt(c12, 2) + "%"
+            det += " &middot; 12m: " + fmt(c12, 2) + "%"
         k.append(kpi("CDI ao dia", fmt(v, 3) + "%", det, s))
 
     s = d.get("selic", [])
     if s:
         dt, v = s[-1]
         k.append(kpi("Selic meta", fmt(v, 2) + "% a.a.",
-                     "Última: %s" % dt, s))
+                     "Ultima: %s" % dt, s))
 
     s = d.get("ipca", [])
     if s:
@@ -242,35 +246,35 @@ def montar_kpis(d):
         c12 = composto(s, 12)
         val = (fmt(c12, 2) + "%") if c12 is not None else fmt(v, 2) + "%"
         k.append(kpi("IPCA 12 meses", val,
-                     "Mês: %s%% · %s" % (fmt(v, 2), dt), s, "#f0b429", True))
+                     "Mes: %s%% &middot; %s" % (fmt(v, 2), dt), s, "#f0b429", True))
 
     s = d.get("sp500", [])
     if s:
         dt, v = s[-1]
         k.append(kpi("S&P 500", fmt(v, 0),
-                     "Última: %s · %s" % (dt, var_html(variacao(s))), s))
+                     "Ultima: %s &middot; %s" % (dt, var_html(variacao(s))), s))
 
     s = d.get("vix", [])
     if s:
         dt, v = s[-1]
         k.append(kpi("VIX", fmt(v, 2),
-                     "Última: %s · %s" % (dt, var_html(variacao(s))), s, "#f85149"))
+                     "Ultima: %s &middot; %s" % (dt, var_html(variacao(s))), s, "#f85149"))
 
     s = d.get("ust10", [])
     if s:
         dt, v = s[-1]
         k.append(kpi("Treasury 10y", fmt(v, 2) + "%",
-                     "Última: %s · %s" % (dt, var_html(variacao(s))), s))
+                     "Ultima: %s &middot; %s" % (dt, var_html(variacao(s))), s))
 
     s = d.get("dxy", [])
     if s:
         dt, v = s[-1]
-        k.append(kpi("DXY índice amplo", fmt(v, 2),
-                     "Última: %s · %s" % (dt, var_html(variacao(s))), s))
+        k.append(kpi("DXY indice amplo", fmt(v, 2),
+                     "Ultima: %s &middot; %s" % (dt, var_html(variacao(s))), s))
 
     if not k:
         return ('<div class="nota">Nenhum dado foi coletado. '
-                'Verifique a conexão e o roda pé desta página.</div>')
+                'Verifique o rodape desta pagina.</div>')
     return "".join(k)
 
 
@@ -287,17 +291,17 @@ def montar_sinais(d):
         v = s[-1][1]
         dif = (v / m20 - 1.0) * 100.0
         if dif >= 0.5:
-            estado, cls = "Pressão compradora", "alto"
+            estado, cls = "Pressao compradora", "alto"
         elif dif <= -0.5:
-            estado, cls = "Pressão vendedora", "baixo"
+            estado, cls = "Pressao vendedora", "baixo"
         else:
             estado, cls = "Neutro", "neutro"
-        linhas.append(("Dólar (PTAX)", estado, cls,
-                       "PTAX R$ %s vs média 20d R$ %s (%s%%) · regra: ±0,5%%"
+        linhas.append(("Dolar (PTAX)", estado, cls,
+                       "PTAX R$ %s vs media 20d R$ %s (%s%%) &middot; regra: +/-0,5%%"
                        % (fmt(v, 4), fmt(m20, 4), fmt(dif, 2))))
     else:
-        linhas.append(("Dólar (PTAX)", "dados insuficientes", "neutro",
-                       "precisa de 20 observações"))
+        linhas.append(("Dolar (PTAX)", "dados insuficientes", "neutro",
+                       "precisa de 20 observacoes"))
 
     s = d.get("vix", [])
     if s:
@@ -311,11 +315,11 @@ def montar_sinais(d):
         else:
             estado, cls = "Estresse", "alto"
         linhas.append(("Volatilidade (VIX)", estado, cls,
-                       "VIX %s · regra: <15 baixa, 15-20 normal, 20-28 elevada, >28 estresse"
+                       "VIX %s &middot; regra: <15 baixa, 15-20 normal, 20-28 elevada, >28 estresse"
                        % fmt(v, 2)))
     else:
         linhas.append(("Volatilidade (VIX)", "dados insuficientes", "neutro",
-                       "sem observações"))
+                       "sem observacoes"))
 
     s = d.get("sp500", [])
     m50 = media(s, 50)
@@ -325,15 +329,15 @@ def montar_sinais(d):
         if dif >= 1.0:
             estado, cls = "Apetite a risco", "baixo"
         elif dif <= -1.0:
-            estado, cls = "Aversão a risco", "alto"
+            estado, cls = "Aversao a risco", "alto"
         else:
             estado, cls = "Neutro", "neutro"
         linhas.append(("Apetite a risco (S&P 500)", estado, cls,
-                       "S&P %s vs média 50d %s (%s%%) · regra: ±1,0%%"
+                       "S&P %s vs media 50d %s (%s%%) &middot; regra: +/-1,0%%"
                        % (fmt(v, 0), fmt(m50, 0), fmt(dif, 2))))
     else:
         linhas.append(("Apetite a risco (S&P 500)", "dados insuficientes", "neutro",
-                       "precisa de 50 observações"))
+                       "precisa de 50 observacoes"))
 
     html = []
     for nome, estado, cls, regra in linhas:
@@ -348,7 +352,7 @@ def montar_graficos(d):
         card_grafico("S&P 500 (FRED SP500)", d.get("sp500", []), False, "#35d07f", 250),
         card_grafico("VIX (FRED VIXCLS)", d.get("vix", []), False, "#f85149", 250),
         card_grafico("Treasury 10 anos (FRED DGS10)", d.get("ust10", []), False, "#f0b429", 250),
-        card_grafico("DXY índice amplo (FRED DTWEXBGS)", d.get("dxy", []), False, "#58a6ff", 250),
+        card_grafico("DXY indice amplo (FRED DTWEXBGS)", d.get("dxy", []), False, "#58a6ff", 250),
         card_grafico("IPCA mensal % (BCB 433)", d.get("ipca", []), True, "#f0b429", 24),
         card_grafico("CDI ao dia % (BCB 12)", d.get("cdi", []), False, "#35d07f", 120),
     ]
@@ -357,14 +361,14 @@ def montar_graficos(d):
 
 def montar_fontes(d):
     mapa = [
-        ("PTAX venda", "BCB · série 10813", "ptax"),
-        ("CDI ao dia", "BCB · série 12", "cdi"),
-        ("Selic meta", "BCB · série 432", "selic"),
-        ("IPCA mensal", "BCB · série 433", "ipca"),
-        ("S&P 500", "FRED · SP500", "sp500"),
-        ("VIX", "FRED · VIXCLS", "vix"),
-        ("Treasury 10 anos", "FRED · DGS10", "ust10"),
-        ("DXY índice amplo", "FRED · DTWEXBGS", "dxy"),
+        ("PTAX venda", "BCB &middot; serie 10813", "ptax"),
+        ("CDI ao dia", "BCB &middot; serie 12", "cdi"),
+        ("Selic meta", "BCB &middot; serie 432", "selic"),
+        ("IPCA mensal", "BCB &middot; serie 433", "ipca"),
+        ("S&P 500", "FRED &middot; SP500", "sp500"),
+        ("VIX", "FRED &middot; VIXCLS", "vix"),
+        ("Treasury 10 anos", "FRED &middot; DGS10", "ust10"),
+        ("DXY indice amplo", "FRED &middot; DTWEXBGS", "dxy"),
     ]
     linhas = []
     for nome, fonte, chave in mapa:
@@ -437,57 +441,57 @@ color:#5c6773;font-size:11px;line-height:1.7}
 <div class="wrap">
   <header>
     <h1>ALPHA <b>B3</b> - Painel de Contexto de Mercado</h1>
-    <div class="sub">Protótipo Fase 1 · dados públicos BCB e FRED · carga gravada em __AGORA__</div>
+    <div class="sub">Prototipo Fase 1 &middot; dados publicos BCB e FRED &middot; carga gravada em __AGORA__</div>
   </header>
 
   <h2>Indicadores de contexto</h2>
   <div class="kpis">__KPIS__</div>
 
-  <h2>Sinalizações de contexto (regras objetivas, em observação)</h2>
+  <h2>Sinalizacoes de contexto (regras objetivas, em observacao)</h2>
   <table>
     <thead><tr><th>Indicador</th><th>Leitura</th><th>Regra aplicada</th></tr></thead>
     <tbody>__SINAIS__</tbody>
   </table>
 
-  <h2>Séries</h2>
+  <h2>Series</h2>
   <div class="grid">__GRAFICOS__</div>
 
   <h2>Qualidade e disponibilidade dos dados</h2>
   <table>
-    <thead><tr><th>Série</th><th>Fonte</th><th>Registros</th>
-    <th>Última data</th><th>Status</th></tr></thead>
+    <thead><tr><th>Serie</th><th>Fonte</th><th>Registros</th>
+    <th>Ultima data</th><th>Status</th></tr></thead>
     <tbody>__FONTES__</tbody>
   </table>
 
-  <h2>O que este painel não faz</h2>
+  <h2>O que este painel nao faz</h2>
   <div class="nota">
-    As leituras acima são regras objetivas de contexto, não recomendação de operação
-    nem probabilidade calibrada. Não existe setup validado, backtest nem sinal de
-    entrada ou saída: isso é a Fase 3 do documento (meses 6 a 8). O painel também não
+    As leituras acima sao regras objetivas de contexto, nao recomendacao de operacao
+    nem probabilidade calibrada. Nao existe setup validado, backtest nem sinal de
+    entrada ou saida: isso e a Fase 3 do documento (meses 6 a 8). O painel tambem nao
     envia ordem a corretora. WIN e WDO em tempo real entram pela Sprint 1, via webhook
     do TradingView.
   </div>
 
-  <h2>Como atualizar este painel</h2>
+  <h2>Como este painel e atualizado</h2>
   <div class="nota">
-    Os números acima são uma carga feita pelo Python em __AGORA__. Para atualizar:
-    rode <b>python alpha_b3_dashboard.py</b> de novo e abra o novo dashboard.html.
-    Para publicar: arraste o dashboard.html para app.netlify.com/drop. Cada carga
-    substitui a anterior.
+    A carga e refeita automaticamente tres vezes por dia util (08h, 13h e 18h, horario
+    de Brasilia) por um servico do GitHub, que roda o script e republica esta pagina
+    no mesmo endereco. Para antecipar uma atualizacao: aba Actions do repositorio,
+    workflow "Atualizar painel ALPHA B3", botao Run workflow.
   </div>
 
-  <h2>Pendências para a próxima sprint</h2>
+  <h2>Pendencias para a proxima sprint</h2>
   <div class="pend">
-    <div><b>WIN e WDO (cotação intradiária)</b><br>
-    Sprint 1, via webhook do TradingView. Sem fonte gratuita confiável de livro de ofertas.</div>
+    <div><b>WIN e WDO (cotacao intradiaria)</b><br>
+    Sprint 1, via webhook do TradingView. Sem fonte gratuita confiavel de livro de ofertas.</div>
     <div><b>Biblioteca de setups</b><br>
-    Fase 3 (meses 6 a 8). Sem setup validado não existe sinal operacional.</div>
-    <div><b>Backtest e métricas</b><br>
-    Fase 3, com os critérios da seção 14 do documento.</div>
+    Fase 3 (meses 6 a 8). Sem setup validado nao existe sinal operacional.</div>
+    <div><b>Backtest e metricas</b><br>
+    Fase 3, com os criterios da secao 14 do documento.</div>
     <div><b>Paper trading</b><br>
     Fase 4 (meses 9 a 12).</div>
     <div><b>Limites de risco</b><br>
-    Módulo 7.7. Parâmetros a definir antes de qualquer operação real.</div>
+    Modulo 7.7. Parametros a definir antes de qualquer operacao real.</div>
   </div>
 
   <footer>__RODAPE__</footer>
@@ -498,7 +502,7 @@ color:#5c6773;font-size:11px;line-height:1.7}
 
 
 def main():
-    print("ALPHA B3 - coletando dados no computador (BCB e FRED)...")
+    print("ALPHA B3 - coletando dados (BCB e FRED)...")
     d = coletar()
 
     html = TEMPLATE
@@ -509,7 +513,7 @@ def main():
     html = html.replace("__FONTES__", montar_fontes(d))
 
     total = sum(len(v) for v in d.values())
-    rodape = ("Carga em %s · %d registros coletados. "
+    rodape = ("Carga em %s &middot; %d registros coletados. "
               "Fontes: Banco Central do Brasil (SGS) e Federal Reserve Economic Data (FRED)."
               % (AGORA, total))
     if ERROS:
@@ -524,7 +528,7 @@ def main():
         print("Falhas:")
         for e in ERROS:
             print("  - " + e)
-    print("Abra o dashboard.html com dois cliques.")
+    print("Pronto.")
 
 
 if __name__ == "__main__":
